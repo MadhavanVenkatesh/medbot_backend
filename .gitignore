@@ -1,0 +1,11 @@
+#env
+.env
+venv/
+.venv/
+
+# Django
+db.sqlite3
+staticfiles/
+media/
+
+__pycache__/
