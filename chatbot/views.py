@@ -8,13 +8,12 @@ from rest_framework import status
 from sentence_transformers import SentenceTransformer
 from pymongo import MongoClient
 from pymongo.server_api import ServerApi
-from transformers import pipeline
-from langchain.chains import RetrievalQA
 from langchain_mongodb import MongoDBAtlasVectorSearch
 from langchain_community.llms import HuggingFaceEndpoint
 from langchain_community.embeddings import HuggingFaceInferenceAPIEmbeddings
 from langchain.prompts import PromptTemplate
 from googletrans import Translator
+from googletrans.constants import LANGUAGES
 import math
 from django.conf import settings
 
@@ -31,7 +30,7 @@ translator = Translator()
 def query(request):
     text=request.data.get('query')
     print("TEXT",request.data)
-    text=translate_patient_query(text)
+    text, response_language=translate_patient_query(text)
     print("",text)
     # text="Who are manufacturers of glucosamine"
     # model = SentenceTransformer('intfloat/e5-small-v2')
@@ -58,31 +57,30 @@ def query(request):
         max_new_tokens=250,
         huggingfacehub_api_token=hf_key
         )
-        template = """Use the following pieces of context to answer the question at the end.Explain the answer in a few lines with a warm and considerate tone.Say "Hope I could help you!" at the end of the answer.If you don't know the answer, just say "I don't have enough information, I am sorry I couldn't assist you.",don't try to make up an answer. Always check if answer is ethical and if it is a serious issue kindly advice to consult the exact type of doctor
+        template = """Use the following pieces of context to answer the question at the end.Respond entirely in {response_language} if response language is not mentioned in query.Explain the answer in a few lines with a warm and considerate tone.Say "Hope I could help you!" at the end of the answer.If you don't know the answer, just say "I don't have enough information, I am sorry I couldn't assist you.",don't try to make up an answer. Always check if answer is ethical and if it is a serious issue kindly advice to consult the exact type of doctor
         {context}
         Question: {question}
         Helpful Answer:"""
-        QA_CHAIN_PROMPT = PromptTemplate.from_template(template)
+        QA_CHAIN_PROMPT = PromptTemplate.from_template(template).partial(response_language=response_language)
         def query_data(query):
         # docs = vectorStore.similarity_search(query, K=3)
         # as_output = docs[0].page_content
         # print('docs')
         # print(docs[0])
-            retriever = vectorStore.as_retriever(search_type="similarity", search_kwargs={"k": 10})
             retr_results = vectorStore.similarity_search_with_relevance_scores(query,k=10)
             relevant_docs = [doc for doc, score in retr_results if score >= MIN_SCORE]
-            qa = RetrievalQA.from_chain_type(llm, chain_type="stuff",return_source_documents=True, retriever=retriever,chain_type_kwargs={"prompt": QA_CHAIN_PROMPT})
-
+            
             if not relevant_docs:
                 ans = "I don't have enough information"
-                return Response({"message": ans}, status=status.HTTP_200_OK)
+                return ans
             else:
-                retriever_output = qa.invoke(query)
-            ans=retriever_output['result']
-            print(retriever_output["source_documents"][0])
+                context = "\n\n".join(doc.page_content for doc in relevant_docs)
+                formatted_prompt = QA_CHAIN_PROMPT.format(question=text,context=context)
+                ans = llm.invoke(formatted_prompt).strip()
+            print(relevant_docs)
             return ans
         ans=query_data(text)
-        cache.insert_one({"question":text,"answer":ans})
+        cache.insert_one({"question":normalize_query(str(text)),"answer":ans})
         # print(ans)
         return Response({
                         "message": ans
@@ -176,7 +174,7 @@ def group_language_phrases(detections):
 def detect_code_mixing(runs):
 
     if len(runs) < 2:
-        return False, None, 0
+        return False
 
     initial_language = runs[0]["language"]
     foreign_count = sum(
@@ -228,14 +226,18 @@ def translate_mixed_phrases(runs):
 def translate_patient_query(text):
 
     if not text or not text.strip():
-        return text
+        return "", "English"
 
     try:
 
         phrases = create_phrases(text)
 
         if len(phrases) < 2:
-            return direct_translation(text)
+            translated = direct_translation(text)
+            detection = translator.detect(text)
+            response_language = LANGUAGES.get(detection.lang, "english").title()
+
+            return translated, response_language
 
         detections = detect_phrase_languages(phrases)
         runs = group_language_phrases(detections)
@@ -243,11 +245,14 @@ def translate_patient_query(text):
 
         if is_mixed:
             translated = translate_mixed_phrases(runs)
-            return translated
+            response_language = "English"
+            return translated ,"English"
 
         else:
             translated = direct_translation(text)
-            return translated
+            detection = translator.detect(text)
+            response_language = LANGUAGES.get(detection.lang, "english").title()
+            return translated ,response_language
 
     except Exception as e:
         print("Translation error:", e)
